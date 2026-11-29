@@ -12,17 +12,26 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
-#include <android/log.h>
 
 #define ORBIS_PORT 8090
+#define ORBIS_QUEUE 120
 #define ORBIS_MAX (2 * 1024 * 1024)
 
-static pthread_once_t orbis_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t orbis_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    uint8_t *data;
+    size_t size;
+    uint64_t seq;
+} OrbisFrame;
 
-static uint8_t orbis_frame[ORBIS_MAX];
-static size_t orbis_size = 0;
-static uint64_t orbis_seq = 0;
+static OrbisFrame frames[ORBIS_QUEUE];
+
+static uint64_t sequence = 0;
+
+static pthread_once_t orbis_once =
+    PTHREAD_ONCE_INIT;
+
+static pthread_mutex_t orbis_lock =
+    PTHREAD_MUTEX_INITIALIZER;
 
 static const char orbis_html[] =
 "<!DOCTYPE html>"
@@ -30,24 +39,30 @@ static const char orbis_html[] =
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<title>OrbisView</title>"
 "<style>"
-"body{margin:0;background:#101014;color:white;"
-"font-family:Arial;text-align:center}"
+"body{background:#101014;color:white;"
+"font-family:Arial;text-align:center;margin:12px}"
 "h1{color:#a970ff}"
-"canvas{width:100%;max-width:1280px;background:black}"
+"canvas{width:100%;background:black;aspect-ratio:16/9}"
 "button{background:#9147ff;color:white;border:0;"
-"padding:15px 30px;border-radius:12px;font-size:16px}"
+"padding:15px 25px;border-radius:12px;font-size:16px}"
+"#info{font-size:13px;color:#aaa}"
 "</style></head><body>"
 "<h1>ORBISVIEW</h1>"
 "<canvas id='screen'></canvas>"
-"<p id='status'>Aguardando conexao</p>"
-"<button onclick='start()'>Assistir gameplay</button>"
-"<p>Experimental V0.4</p>"
+"<p id='msg'>Pronto para iniciar</p>"
+"<button id='play'>Assistir gameplay</button>"
+"<p id='info'></p>"
+"<p>Experimental V0.4.1</p>"
 "<script>"
-"let running=false,decoder=null,last=0,ready=false;"
-"let sps=null,pps=null,ts=0;"
-"const status=document.getElementById('status');"
+"const msg=document.getElementById('msg');"
+"const info=document.getElementById('info');"
 "const canvas=document.getElementById('screen');"
 "const ctx=canvas.getContext('2d');"
+"let decoder=null,running=false,ready=false;"
+"let sps=null,pps=null,last=0,ts=0,total=0;"
+"let rendered=0;"
+
+"window.onerror=(m)=>{msg.textContent='Erro JS: '+m;};"
 
 "function units(b){"
 "let a=[];"
@@ -61,62 +76,85 @@ static const char orbis_html[] =
 "data:b.slice(v[1],i+1<a.length?a[i+1][0]:b.length)"
 "}));}"
 
-"function hex(n){return n.toString(16).padStart(2,'0');}"
+"function hex(n){"
+"return n.toString(16).padStart(2,'0');}"
 
 "function process(b){"
 "let n=units(b);"
+"total++;"
 "for(let u of n){"
 "if(u.type===7)sps=u.data;"
 "if(u.type===8)pps=u.data;}"
 "let key=n.some(u=>u.type===5);"
-"if(!n.some(u=>u.type===1||u.type===5))return;"
+"info.textContent='Amostras: '+total+"
+"' | Imagens: '+rendered+"
+"' | NAL: '+n.map(u=>u.type).join(',')+"
+"' | SPS: '+!!sps+' | PPS: '+!!pps;"
 "if(!ready){"
-"if(!sps||!pps||!key||sps.length<4)return;"
+"if(!sps||!pps||!key||sps.length<4){"
+"msg.textContent='Aguardando quadro-chave';return;}"
 "decoder.configure({"
 "codec:'avc1.'+hex(sps[1])+hex(sps[2])+hex(sps[3]),"
 "optimizeForLatency:true});"
-"ready=true;}"
+"ready=true;"
+"msg.textContent='Decodificando video';}"
+"if(!n.some(u=>u.type===1||u.type===5))return;"
 "if(key&&sps&&pps){"
 "let out=new Uint8Array(8+sps.length+pps.length+b.length);"
-"out.set([0,0,0,1],0);out.set(sps,4);"
+"out.set([0,0,0,1],0);"
+"out.set(sps,4);"
 "out.set([0,0,0,1],4+sps.length);"
 "out.set(pps,8+sps.length);"
-"out.set(b,8+sps.length+pps.length);b=out;}"
+"out.set(b,8+sps.length+pps.length);"
+"b=out;}"
 "decoder.decode(new EncodedVideoChunk({"
-"type:key?'key':'delta',timestamp:ts+=16667,data:b}));"
+"type:key?'key':'delta',"
+"timestamp:ts+=16667,data:b}));"
 "}"
 
 "async function start(){"
 "if(running)return;"
+"msg.textContent='Iniciando player...';"
 "if(!window.VideoDecoder){"
-"status.textContent='WebCodecs indisponivel';return;}"
+"msg.textContent='WebCodecs indisponivel neste navegador';"
+"return;}"
 "running=true;"
 "decoder=new VideoDecoder({"
 "output:f=>{"
+"if(canvas.width!==f.displayWidth)"
 "canvas.width=f.displayWidth;"
+"if(canvas.height!==f.displayHeight)"
 "canvas.height=f.displayHeight;"
-"ctx.drawImage(f,0,0);f.close();"
-"status.textContent='TRANSMITINDO';},"
-"error:e=>{ready=false;"
-"status.textContent='Decoder: '+e.message;}"
+"ctx.drawImage(f,0,0);"
+"f.close();rendered++;"
+"msg.textContent='TRANSMITINDO';},"
+"error:e=>{"
+"running=false;ready=false;"
+"msg.textContent='Erro decoder: '+e.message;}"
 "});"
+"msg.textContent='Recebendo dados do PS4...';"
 "while(running){"
 "try{"
-"let r=await fetch('/frame',{cache:'no-store'});"
-"let seq=Number(r.headers.get('X-Frame')||0);"
-"if(r.ok&&seq!==last){"
+"let r=await fetch('/frame?after='+last,"
+"{cache:'no-store'});"
+"if(r.status===204){"
+"await new Promise(r=>setTimeout(r,10));"
+"continue;}"
+"if(!r.ok)throw Error('HTTP '+r.status);"
+"let seq=Number(r.headers.get('X-Frame'));"
 "let b=new Uint8Array(await r.arrayBuffer());"
 "if(last&&seq!==last+1){"
 "if(decoder.state==='configured')decoder.reset();"
 "ready=false;}"
 "last=seq;"
-"if(decoder.state==='closed'){"
-"running=false;"
-"status.textContent='Recarregue a pagina';break;}"
-"process(b);}"
-"}catch(e){status.textContent=e.message;}"
-"await new Promise(r=>setTimeout(r,5));"
+"if(decoder.state==='closed')break;"
+"process(b);"
+"}catch(e){"
+"msg.textContent='Erro: '+e.message;"
+"running=false;}"
 "}}"
+"document.getElementById('play')."
+"addEventListener('click',start);"
 "</script></body></html>";
 
 static bool orbis_send(
@@ -126,7 +164,8 @@ static bool orbis_send(
 
     while(size > 0)
     {
-        ssize_t n = send(fd, p, size, MSG_NOSIGNAL);
+        ssize_t n = send(
+            fd, p, size, MSG_NOSIGNAL);
 
         if(n <= 0)
             return false;
@@ -142,7 +181,8 @@ static void *orbis_server(void *arg)
 {
     (void)arg;
 
-    int server = socket(AF_INET, SOCK_STREAM, 0);
+    int server = socket(
+        AF_INET, SOCK_STREAM, 0);
 
     if(server < 0)
         return NULL;
@@ -158,9 +198,11 @@ static void *orbis_server(void *arg)
 
     addr.sin_family = AF_INET;
     addr.sin_port = htons(ORBIS_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr =
+        htonl(INADDR_LOOPBACK);
 
-    if(bind(server, (struct sockaddr *)&addr,
+    if(bind(server,
+        (struct sockaddr *)&addr,
         sizeof(addr)) < 0)
     {
         close(server);
@@ -183,7 +225,8 @@ static void *orbis_server(void *arg)
 
     while(1)
     {
-        int client = accept(server, NULL, NULL);
+        int client = accept(
+            server, NULL, NULL);
 
         if(client < 0)
             continue;
@@ -191,10 +234,12 @@ static void *orbis_server(void *arg)
         struct timeval timeout = {2, 0};
 
         setsockopt(client, SOL_SOCKET,
-            SO_RCVTIMEO, &timeout, sizeof(timeout));
+            SO_RCVTIMEO,
+            &timeout, sizeof(timeout));
 
         setsockopt(client, SOL_SOCKET,
-            SO_SNDTIMEO, &timeout, sizeof(timeout));
+            SO_SNDTIMEO,
+            &timeout, sizeof(timeout));
 
         char req[2048];
 
@@ -211,28 +256,68 @@ static void *orbis_server(void *arg)
 
         char header[512];
 
-        if(strncmp(req, "GET /frame ", 11) == 0)
+        if(strncmp(req,
+            "GET /frame?after=", 17) == 0)
         {
+            uint64_t after =
+                strtoull(req + 17, NULL, 10);
+
+            size_t size = 0;
+            uint64_t seq = 0;
+
             pthread_mutex_lock(&orbis_lock);
 
-            size_t size = orbis_size;
-            uint64_t seq = orbis_seq;
+            uint64_t oldest =
+                sequence >= ORBIS_QUEUE
+                ? sequence - ORBIS_QUEUE + 1
+                : 1;
 
-            memcpy(copy, orbis_frame, size);
+            if(after < sequence)
+            {
+                seq = after + 1;
+
+                if(seq < oldest)
+                    seq = oldest;
+
+                OrbisFrame *f =
+                    &frames[seq % ORBIS_QUEUE];
+
+                if(f->seq == seq && f->data)
+                {
+                    size = f->size;
+                    memcpy(copy, f->data, size);
+                }
+            }
 
             pthread_mutex_unlock(&orbis_lock);
 
-            snprintf(header, sizeof(header),
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: application/octet-stream\r\n"
-                "Content-Length: %zu\r\n"
-                "X-Frame: %llu\r\n"
-                "Cache-Control: no-store\r\n"
-                "Connection: close\r\n\r\n",
-                size, (unsigned long long)seq);
+            if(!size)
+            {
+                const char *empty =
+                    "HTTP/1.1 204 No Content\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n";
 
-            if(orbis_send(client, header, strlen(header)))
-                orbis_send(client, copy, size);
+                orbis_send(client,
+                    empty, strlen(empty));
+            }
+            else
+            {
+                snprintf(header, sizeof(header),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/octet-stream\r\n"
+                    "Content-Length: %zu\r\n"
+                    "X-Frame: %llu\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n",
+                    size, (unsigned long long)seq);
+
+                if(orbis_send(client,
+                    header, strlen(header)))
+                {
+                    orbis_send(client, copy, size);
+                }
+            }
         }
         else
         {
@@ -244,9 +329,12 @@ static void *orbis_server(void *arg)
                 "Connection: close\r\n\r\n",
                 strlen(orbis_html));
 
-            if(orbis_send(client, header, strlen(header)))
+            if(orbis_send(client,
+                header, strlen(header)))
+            {
                 orbis_send(client, orbis_html,
                     strlen(orbis_html));
+            }
         }
 
         close(client);
@@ -269,21 +357,31 @@ static void orbis_start_server(void)
 static inline void orbis_stream_push(
     const uint8_t *data, size_t size)
 {
-    if(!data || !size)
+    if(!data || !size || size > ORBIS_MAX)
         return;
 
-    pthread_once(&orbis_once, orbis_start_server);
+    pthread_once(
+        &orbis_once, orbis_start_server);
 
-    if(size > ORBIS_MAX)
+    uint8_t *copy = malloc(size);
+
+    if(!copy)
         return;
 
-    if(pthread_mutex_trylock(&orbis_lock) != 0)
-        return;
+    memcpy(copy, data, size);
 
-    memcpy(orbis_frame, data, size);
+    pthread_mutex_lock(&orbis_lock);
 
-    orbis_size = size;
-    orbis_seq++;
+    uint64_t seq = ++sequence;
+
+    OrbisFrame *f =
+        &frames[seq % ORBIS_QUEUE];
+
+    free(f->data);
+
+    f->data = copy;
+    f->size = size;
+    f->seq = seq;
 
     pthread_mutex_unlock(&orbis_lock);
 }
