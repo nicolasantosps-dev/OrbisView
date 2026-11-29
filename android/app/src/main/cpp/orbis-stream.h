@@ -1,6 +1,8 @@
 #ifndef ORBIS_STREAM_H
 #define ORBIS_STREAM_H
 
+#include "orbis-audio.h"
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -20,6 +22,9 @@
 #define ORBIS_MEMORY (32 * 1024 * 1024)
 #define ORBIS_PARAM 8192
 
+#define AUDIO_QUEUE 128
+#define AUDIO_MAX 65536
+
 typedef struct {
     uint8_t *data;
     size_t size;
@@ -27,7 +32,21 @@ typedef struct {
     bool key;
 } OrbisFrame;
 
+typedef struct {
+    uint8_t data[AUDIO_MAX];
+    size_t size;
+    uint32_t rate;
+    uint32_t channels;
+    uint64_t seq;
+} OrbisAudio;
+
 static OrbisFrame frames[ORBIS_QUEUE];
+static OrbisAudio audio_frames[AUDIO_QUEUE];
+
+static uint64_t audio_sequence = 0;
+
+static pthread_mutex_t audio_lock =
+    PTHREAD_MUTEX_INITIALIZER;
 
 static uint8_t sps[ORBIS_PARAM];
 static uint8_t pps[ORBIS_PARAM];
@@ -46,6 +65,38 @@ static pthread_mutex_t orbis_lock =
 static pthread_once_t orbis_once =
     PTHREAD_ONCE_INIT;
 
+void orbis_audio_push(
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint32_t channels)
+{
+    if(!samples || !sample_count ||
+       sample_count > AUDIO_MAX / sizeof(int16_t) ||
+       !sample_rate || !channels ||
+       channels > 8 ||
+       sample_count % channels)
+        return;
+
+    size_t size = sample_count * sizeof(int16_t);
+
+    pthread_mutex_lock(&audio_lock);
+
+    uint64_t seq = ++audio_sequence;
+
+    OrbisAudio *a =
+        &audio_frames[seq % AUDIO_QUEUE];
+
+    memcpy(a->data, samples, size);
+
+    a->size = size;
+    a->rate = sample_rate;
+    a->channels = channels;
+    a->seq = seq;
+
+    pthread_mutex_unlock(&audio_lock);
+}
+
 static size_t find_start(
     const uint8_t *b, size_t n,
     size_t from, size_t *prefix)
@@ -61,7 +112,7 @@ static size_t find_start(
             }
 
             if(i + 3 < n &&
-                b[i+2] == 0 && b[i+3] == 1)
+               b[i+2] == 0 && b[i+3] == 1)
             {
                 *prefix = 4;
                 return i;
@@ -78,8 +129,8 @@ static bool inspect_video(
     bool key = false;
     size_t prefix = 0;
 
-    size_t pos = find_start(
-        data, size, 0, &prefix);
+    size_t pos =
+        find_start(data,size,0,&prefix);
 
     while(pos < size &&
           pos + prefix < size)
@@ -88,21 +139,20 @@ static bool inspect_video(
         size_t next_prefix = 0;
 
         size_t end = find_start(
-            data, size, start + 1,
-            &next_prefix);
+            data,size,start+1,&next_prefix);
 
         uint8_t type = data[start] & 31;
         size_t length = end - start;
 
         if(type == 7 && length <= ORBIS_PARAM)
         {
-            memcpy(sps, data + start, length);
+            memcpy(sps,data+start,length);
             sps_size = length;
         }
 
         if(type == 8 && length <= ORBIS_PARAM)
         {
-            memcpy(pps, data + start, length);
+            memcpy(pps,data+start,length);
             pps_size = length;
         }
 
@@ -120,36 +170,46 @@ static const char orbis_html[] =
 "<!DOCTYPE html>"
 "<html><head>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>ONLIVE</title>"
+"<title>ONSTREAM</title>"
 "<style>"
 "body{background:#0b0b0d;color:white;"
 "font-family:Arial;text-align:center;margin:12px}"
-"h1{font-style:italic}"
+"h1{font-style:italic;letter-spacing:1px}"
 "h1 span{color:#ed2338}"
 "canvas{width:100%;max-width:1280px;"
-"background:black;aspect-ratio:16/9}"
+"background:black;aspect-ratio:16/9;"
+"border-radius:8px}"
 "button{background:#c51d30;color:white;"
-"border:0;padding:14px 24px;"
-"border-radius:12px;font-size:16px;margin:4px}"
-"#info{font-size:13px;color:#aaa}"
+"border:0;padding:14px 20px;"
+"border-radius:10px;font-size:15px;margin:4px}"
+"#info,#audioinfo{font-size:13px;color:#aaa}"
 "</style></head><body>"
-"<h1>ON<span>LIVE</span></h1>"
+"<h1>ON<span>STREAM</span></h1>"
 "<canvas id='screen'></canvas>"
 "<p id='msg'>Pronto para transmitir</p>"
 "<button id='play'>Assistir gameplay</button>"
+"<button id='sound'>Ativar audio</button>"
 "<button id='full'>Tela cheia</button>"
 "<p id='info'></p>"
-"<p>V0.5.1 - Keyframe Fix</p>"
+"<p id='audioinfo'>Audio desativado</p>"
+"<p>V0.6 - Audio Update</p>"
 "<script>"
+
 "const msg=document.getElementById('msg');"
 "const info=document.getElementById('info');"
+"const ai=document.getElementById('audioinfo');"
 "const canvas=document.getElementById('screen');"
 "const ctx=canvas.getContext('2d');"
 
 "let decoder=null,running=false,ready=false;"
 "let sps=null,pps=null,ts=0;"
-"let total=0,rendered=0,fps=0,keys=0;"
+"let rendered=0,fps=0,keys=0;"
 "let pending=new Uint8Array(0);"
+
+"let ac=null,audioRunning=false;"
+"let audioNext=0,audioPackets=0;"
+"let audioAbort=null,audioGain=null;"
+"let audioGeneration=0;"
 
 "setInterval(()=>{"
 "info.textContent='FPS: '+fps+"
@@ -158,7 +218,10 @@ static const char orbis_html[] =
 "' | Fila: '+(decoder&&decoder.state!=='closed'"
 "?decoder.decodeQueueSize:0)+"
 "' | SPS: '+!!sps+' | PPS: '+!!pps;"
-"fps=0;},1000);"
+"fps=0;"
+"if(audioRunning&&audioPackets>0)"
+"ai.textContent='AUDIO ATIVO | Pacotes: '+audioPackets;"
+"},1000);"
 
 "function units(b){"
 "let a=[];"
@@ -194,13 +257,12 @@ static const char orbis_html[] =
 "});}"
 
 "async function process(b,reset){"
-
 "if(reset){"
 "if(decoder&&decoder.state==='configured')"
 "decoder.reset();"
 "ready=false;}"
 
-"let n=units(b);total++;"
+"let n=units(b);"
 
 "for(let u of n){"
 "if(u.type===7)sps=u.data;"
@@ -231,9 +293,7 @@ static const char orbis_html[] =
 "out.set(sps,4);"
 "out.set([0,0,0,1],4+sps.length);"
 "out.set(pps,8+sps.length);"
-
 "out.set(b,8+sps.length+pps.length);"
-
 "b=out;}"
 
 "while(decoder.state==='configured'&&"
@@ -250,8 +310,7 @@ static const char orbis_html[] =
 "ready=false;"
 "if(decoder.state==='configured')decoder.reset();"
 "msg.textContent='Aguardando novo keyframe: '+e.message;"
-"}"
-"}"
+"}}"
 
 "async function start(){"
 "if(running)return;"
@@ -259,7 +318,7 @@ static const char orbis_html[] =
 "msg.textContent='WebCodecs indisponivel';return;}"
 
 "running=true;ready=false;"
-"total=0;rendered=0;ts=0;keys=0;"
+"rendered=0;ts=0;keys=0;"
 "sps=null;pps=null;"
 "pending=new Uint8Array(0);"
 
@@ -267,6 +326,7 @@ static const char orbis_html[] =
 "decoder=makeDecoder();"
 
 "let reader=null;"
+
 "try{"
 "msg.textContent='Conectando ao servidor...';"
 "let response=await fetch('/live',{cache:'no-store'});"
@@ -284,6 +344,7 @@ static const char orbis_html[] =
 "pending=combined;"
 
 "let offset=0;"
+
 "while(pending.length-offset>=8&&running){"
 "let view=new DataView(pending.buffer,offset,8);"
 "let size=view.getUint32(0);"
@@ -307,8 +368,135 @@ static const char orbis_html[] =
 "if(decoder&&decoder.state!=='closed')decoder.close();"
 "}}"
 
+"function playPCM(b,rate,channels){"
+"if(!ac||ac.state!=='running')return;"
+"if(rate<8000||rate>192000||"
+"channels<1||channels>8)return;"
+
+"let count=Math.floor(b.length/(2*channels));"
+"if(!count)return;"
+
+"let now=ac.currentTime;"
+
+"if(audioNext<now)"
+"audioNext=now+0.10;"
+
+"if(audioNext>now+0.35)return;"
+
+"let buffer=ac.createBuffer(channels,count,rate);"
+"let view=new DataView(b.buffer,b.byteOffset,b.byteLength);"
+
+"for(let c=0;c<channels;c++){"
+"let out=buffer.getChannelData(c);"
+"for(let i=0;i<count;i++){"
+"out[i]=view.getInt16((i*channels+c)*2,true)/32768;"
+"}}"
+
+"let source=ac.createBufferSource();"
+"source.buffer=buffer;"
+"source.connect(audioGain);"
+"source.onended=()=>source.disconnect();"
+"source.start(audioNext);"
+"audioNext+=buffer.duration;"
+"audioPackets++;"
+"}"
+
+"async function startAudio(){"
+"if(audioRunning)return;"
+
+"let generation=++audioGeneration;"
+"let reader=null;"
+
+"audioRunning=true;"
+"audioPackets=0;"
+"audioNext=0;"
+"audioAbort=new AbortController();"
+
+"try{"
+"let AudioClass=window.AudioContext||window.webkitAudioContext;"
+"if(!AudioClass)throw Error('AudioContext indisponivel');"
+
+"if(!ac||ac.state==='closed'){"
+"ac=new AudioClass();"
+"audioGain=ac.createGain();"
+"audioGain.connect(ac.destination);"
+"}"
+
+"audioGain.gain.value=1;"
+"await ac.resume();"
+
+"if(generation!==audioGeneration)return;"
+
+"ai.textContent='Aguardando audio do PS4...';"
+"document.getElementById('sound').textContent='Desativar audio';"
+
+"let response=await fetch('/audio',{"
+"cache:'no-store',signal:audioAbort.signal});"
+
+"if(!response.ok)throw Error('HTTP '+response.status);"
+
+"reader=response.body.getReader();"
+"let p=new Uint8Array(0);"
+
+"while(audioRunning&&generation===audioGeneration){"
+"let result=await reader.read();"
+"if(result.done)break;"
+
+"let combined=new Uint8Array(p.length+result.value.length);"
+"combined.set(p);"
+"combined.set(result.value,p.length);"
+"p=combined;"
+
+"let offset=0;"
+
+"while(p.length-offset>=12&&audioRunning&&"
+"generation===audioGeneration){"
+
+"let v=new DataView(p.buffer,offset,12);"
+"let size=v.getUint32(0);"
+"let rate=v.getUint32(4);"
+"let channels=v.getUint32(8);"
+
+"if(size>65536)throw Error('Audio invalido');"
+"if(p.length-offset<12+size)break;"
+
+"playPCM(p.slice(offset+12,offset+12+size),rate,channels);"
+"offset+=12+size;"
+"}"
+
+"p=p.slice(offset);"
+"}"
+
+"if(generation===audioGeneration)"
+"ai.textContent='Conexao de audio encerrada';"
+
+"}catch(e){"
+"if(generation===audioGeneration&&e.name!=='AbortError')"
+"ai.textContent='Erro audio: '+e.message;"
+"}finally{"
+"if(reader)try{await reader.cancel();}catch(e){}"
+"if(generation===audioGeneration){"
+"audioRunning=false;"
+"document.getElementById('sound').textContent='Ativar audio';"
+"}}}"
+
+"function stopAudio(){"
+"audioRunning=false;"
+"audioGeneration++;"
+"if(audioAbort)audioAbort.abort();"
+"if(audioGain)audioGain.gain.value=0;"
+"if(ac){ac.close().catch(()=>{});ac=null;}"
+"ai.textContent='Audio desativado';"
+"document.getElementById('sound').textContent='Ativar audio';"
+"}"
+
 "document.getElementById('play')."
 "addEventListener('click',start);"
+
+"document.getElementById('sound')."
+"addEventListener('click',()=>{"
+"if(audioRunning)stopAudio();else startAudio();"
+"});"
 
 "document.getElementById('full')."
 "addEventListener('click',()=>{"
@@ -319,14 +507,14 @@ static const char orbis_html[] =
 "</script></body></html>";
 
 static bool orbis_send(
-    int fd, const void *data, size_t size)
+    int fd,const void *data,size_t size)
 {
     const uint8_t *p = data;
 
     while(size > 0)
     {
-        ssize_t n = send(
-            fd, p, size, MSG_NOSIGNAL);
+        ssize_t n =
+            send(fd,p,size,MSG_NOSIGNAL);
 
         if(n <= 0)
             return false;
@@ -338,7 +526,7 @@ static bool orbis_send(
     return true;
 }
 
-static void orbis_live(int client)
+static bool send_stream_header(int client)
 {
     const char *header =
         "HTTP/1.1 200 OK\r\n"
@@ -346,7 +534,98 @@ static void orbis_live(int client)
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n";
 
-    if(!orbis_send(client, header, strlen(header)))
+    return orbis_send(
+        client,header,strlen(header));
+}
+
+static bool client_closed(int client)
+{
+    char b;
+
+    ssize_t n = recv(
+        client,&b,1,
+        MSG_PEEK | MSG_DONTWAIT);
+
+    return n == 0;
+}
+
+static void orbis_audio_live(int client)
+{
+    if(!send_stream_header(client))
+        return;
+
+    uint8_t *copy = malloc(AUDIO_MAX);
+
+    if(!copy)
+        return;
+
+    pthread_mutex_lock(&audio_lock);
+
+    uint64_t cursor = audio_sequence + 1;
+
+    pthread_mutex_unlock(&audio_lock);
+
+    while(1)
+    {
+        size_t size = 0;
+        uint32_t rate = 0;
+        uint32_t channels = 0;
+
+        pthread_mutex_lock(&audio_lock);
+
+        if(audio_sequence >= cursor &&
+           audio_sequence - cursor > 16)
+        {
+            cursor = audio_sequence;
+        }
+
+        if(cursor <= audio_sequence)
+        {
+            OrbisAudio *a =
+                &audio_frames[cursor % AUDIO_QUEUE];
+
+            if(a->seq == cursor)
+            {
+                size = a->size;
+                rate = a->rate;
+                channels = a->channels;
+
+                memcpy(copy,a->data,size);
+            }
+
+            cursor++;
+        }
+
+        pthread_mutex_unlock(&audio_lock);
+
+        if(!size)
+        {
+            if(client_closed(client))
+                break;
+
+            usleep(5000);
+            continue;
+        }
+
+        uint32_t packet[3];
+
+        packet[0] = htonl((uint32_t)size);
+        packet[1] = htonl(rate);
+        packet[2] = htonl(channels);
+
+        if(!orbis_send(client,packet,sizeof(packet)))
+            break;
+
+        if(!orbis_send(client,copy,size))
+            break;
+    }
+
+    free(copy);
+}
+
+static void orbis_live(int client)
+{
+    if(!send_stream_header(client))
         return;
 
     uint8_t *copy =
@@ -374,8 +653,8 @@ static void orbis_live(int client)
         }
 
         if(cursor && cursor <= sequence &&
-            sequence - cursor > 120 &&
-            last_idr > cursor)
+           sequence - cursor > 120 &&
+           last_idr > cursor)
         {
             cursor = last_idr;
             reset = true;
@@ -428,6 +707,9 @@ static void orbis_live(int client)
 
         if(!size)
         {
+            if(client_closed(client))
+                break;
+
             usleep(5000);
             continue;
         }
@@ -476,6 +758,10 @@ static void *orbis_client(void *arg)
         {
             orbis_live(client);
         }
+        else if(strncmp(req,"GET /audio ",11)==0)
+        {
+            orbis_audio_live(client);
+        }
         else
         {
             char header[512];
@@ -489,8 +775,11 @@ static void *orbis_client(void *arg)
                 strlen(orbis_html));
 
             if(orbis_send(client,header,strlen(header)))
-                orbis_send(client,orbis_html,
+            {
+                orbis_send(
+                    client,orbis_html,
                     strlen(orbis_html));
+            }
         }
     }
 
@@ -612,19 +901,4 @@ static inline void orbis_stream_push(
     }
 
     OrbisFrame *f =
-        &frames[seq % ORBIS_QUEUE];
-
-    f->data = copy;
-    f->size = size;
-    f->seq = seq;
-    f->key = key;
-
-    memory_used += size;
-
-    if(key)
-        last_idr = seq;
-
-    pthread_mutex_unlock(&orbis_lock);
-}
-
-#endif
+        &frame
