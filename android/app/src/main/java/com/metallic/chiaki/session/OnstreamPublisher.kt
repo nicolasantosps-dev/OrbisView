@@ -1,8 +1,6 @@
 package com.metallic.chiaki.session
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.util.Log
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
@@ -71,9 +69,11 @@ class OnstreamPublisher(context: Context) {
 
             } catch (e: Exception) {
 
-                Log.e(TAG, "Erro no audio do PS4", e)
+                Log.e(TAG, "Erro no audio", e)
 
-                audioDevice.stop()
+                disconnect()
+
+                return false
             }
 
             true
@@ -137,20 +137,6 @@ class OnstreamPublisher(context: Context) {
 
     private suspend fun publishGameAudio() {
 
-        if (
-            appContext.checkSelfPermission(
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-        ) {
-
-            Log.w(
-                TAG,
-                "Audio bloqueado: desative a permissao de microfone"
-            )
-
-            return
-        }
-
         val options = LocalAudioTrackOptions(
             noiseSuppression = false,
             echoCancellation = false,
@@ -184,18 +170,10 @@ class OnstreamPublisher(context: Context) {
 
         if (!published) {
 
-            audioDevice.stop()
-
-            track.dispose()
-
-            audioTrack = null
-
-            Log.e(TAG, "Falha ao publicar audio")
-
-            return
+            error("Falha ao publicar audio")
         }
 
-        Log.i(TAG, "Audio original do PS4 publicado")
+        Log.i(TAG, "ONSTREAM Game Audio iniciado")
     }
 
     fun disconnect() {
