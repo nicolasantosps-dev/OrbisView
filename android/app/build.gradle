@@ -7,16 +7,19 @@ plugins {
 
 def rootCMakeLists = "../../CMakeLists.txt"
 def rootCMakeListsContent = file(rootCMakeLists).text
+
 static def grepVersionComponent(content, varname) {
     def match = content =~ /set\($varname ([0-9]+)\)/
     if(!match.find())
         throw new GradleException("Failed to find $varname in CMakeLists.txt")
     return match.group(1)
 }
+
 def chiakiVersionMajor = grepVersionComponent(rootCMakeListsContent, "CHIAKI_VERSION_MAJOR")
 def chiakiVersionMinor = grepVersionComponent(rootCMakeListsContent, "CHIAKI_VERSION_MINOR")
 def chiakiVersionPatch = grepVersionComponent(rootCMakeListsContent, "CHIAKI_VERSION_PATCH")
 def chiakiVersion = "$chiakiVersionMajor.$chiakiVersionMinor.$chiakiVersionPatch"
+
 println("Determined Chiaki Version: $chiakiVersion")
 
 android {
@@ -30,6 +33,7 @@ android {
         targetSdk 35
         versionCode 12
         versionName chiakiVersion
+
         externalNativeBuild {
             cmake {
                 arguments "-DCHIAKI_ENABLE_TESTS=OFF",
@@ -87,6 +91,7 @@ android {
 
     Properties properties = new Properties()
     def propertiesFile = file("../local.properties")
+
     if (propertiesFile.exists()) {
         properties.load(propertiesFile.newDataInputStream())
     }
@@ -131,6 +136,9 @@ dependencies {
     ksp libs.moshi.kotlin.codegen
 
     implementation libs.oboe
+
+    // ONSTREAM V07 - LiveKit WebRTC
+    implementation 'io.livekit:livekit-android:2.9.0'
 
     testImplementation 'junit:junit:4.13.2'
 }
