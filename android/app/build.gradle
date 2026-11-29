@@ -137,8 +137,8 @@ dependencies {
 
     implementation libs.oboe
 
-    // ONSTREAM V07 - LiveKit WebRTC
-    implementation 'io.livekit:livekit-android:2.9.0'
+    // ONSTREAM V09 - Custom Game Audio
+    implementation 'io.livekit:livekit-android:2.31.0'
 
     testImplementation 'junit:junit:4.13.2'
 }
