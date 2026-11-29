@@ -80,14 +80,9 @@ class OnstreamPublisher(context: Context) {
 
         track.startCapture()
 
-        val published =
-            room.localParticipant.publishVideoTrack(track)
+        room.localParticipant.publishVideoTrack(track)
 
-        if (!published) {
-            error("Falha ao publicar video")
-        }
-
-        Log.i(TAG, "Video ONSTREAM publicado")
+        Log.i(TAG, "Solicitacao de publicacao concluida")
     }
 
     fun disconnect() {
