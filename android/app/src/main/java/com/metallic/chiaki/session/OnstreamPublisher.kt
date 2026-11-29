@@ -1,14 +1,21 @@
 package com.metallic.chiaki.session
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
+import io.livekit.android.AudioOptions
 import io.livekit.android.room.Room
+import io.livekit.android.room.track.LocalAudioTrack
+import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoEncoding
 import io.livekit.android.room.participant.VideoTrackPublishOptions
+import io.livekit.android.room.participant.AudioTrackPublishOptions
 import kotlinx.coroutines.CancellationException
 
 class OnstreamPublisher(context: Context) {
@@ -19,12 +26,26 @@ class OnstreamPublisher(context: Context) {
             "wss://onstream-xgkapp2s.livekit.cloud"
     }
 
-    private val room: Room =
-        LiveKit.create(context.applicationContext)
+    private val appContext =
+        context.applicationContext
+
+    private val audioDevice =
+        OnstreamAudioDevice()
+
+    private val room: Room = LiveKit.create(
+        appContext,
+        overrides = LiveKitOverrides(
+            audioOptions = AudioOptions(
+                disableAudioPrewarming = true
+            )
+        )
+    )
 
     private var connected = false
 
     private var videoTrack: LocalVideoTrack? = null
+
+    private var audioTrack: LocalAudioTrack? = null
 
     suspend fun connect(token: String): Boolean {
 
@@ -38,9 +59,22 @@ class OnstreamPublisher(context: Context) {
 
             connected = true
 
-            Log.i(TAG, "LiveKit conectado")
-
             publishVideo()
+
+            try {
+
+                publishGameAudio()
+
+            } catch (e: CancellationException) {
+
+                throw e
+
+            } catch (e: Exception) {
+
+                Log.e(TAG, "Erro no audio do PS4", e)
+
+                audioDevice.stop()
+            }
 
             true
 
@@ -89,7 +123,8 @@ class OnstreamPublisher(context: Context) {
                 maxFps = 30
             ),
             simulcast = false,
-            videoCodec = "h264"
+            videoCodec = "h264",
+            stream = "onstream"
         )
 
         room.localParticipant.publishVideoTrack(
@@ -100,7 +135,72 @@ class OnstreamPublisher(context: Context) {
         Log.i(TAG, "ONSTREAM 720p 30FPS H264")
     }
 
+    private suspend fun publishGameAudio() {
+
+        if (
+            appContext.checkSelfPermission(
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+
+            Log.w(
+                TAG,
+                "Audio bloqueado: desative a permissao de microfone"
+            )
+
+            return
+        }
+
+        val options = LocalAudioTrackOptions(
+            noiseSuppression = false,
+            echoCancellation = false,
+            autoGainControl = false,
+            highPassFilter = false,
+            typingNoiseDetection = false
+        )
+
+        val track = room.localParticipant.createAudioTrack(
+            name = "onstream-game-audio",
+            options = options
+        )
+
+        audioTrack = track
+
+        track.setAudioBufferCallback(audioDevice)
+
+        audioDevice.start()
+
+        val published =
+            room.localParticipant.publishAudioTrack(
+                track,
+                AudioTrackPublishOptions(
+                    name = "onstream-game-audio",
+                    audioBitrate = 96000,
+                    dtx = false,
+                    red = true,
+                    stream = "onstream"
+                )
+            )
+
+        if (!published) {
+
+            audioDevice.stop()
+
+            track.dispose()
+
+            audioTrack = null
+
+            Log.e(TAG, "Falha ao publicar audio")
+
+            return
+        }
+
+        Log.i(TAG, "Audio original do PS4 publicado")
+    }
+
     fun disconnect() {
+
+        audioDevice.stop()
 
         try {
             videoTrack?.stopCapture()
@@ -111,8 +211,14 @@ class OnstreamPublisher(context: Context) {
         } catch (_: Exception) {}
 
         try {
+            audioTrack?.dispose()
+        } catch (_: Exception) {}
+
+        try {
             videoTrack?.dispose()
         } catch (_: Exception) {}
+
+        audioTrack = null
 
         videoTrack = null
 
