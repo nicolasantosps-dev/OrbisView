@@ -901,4 +901,21 @@ static inline void orbis_stream_push(
     }
 
     OrbisFrame *f =
-        &frame
+    
+        &frames[seq % ORBIS_QUEUE];
+
+    f->data = copy;
+    f->size = size;
+    f->seq = seq;
+    f->key = key;
+
+    memory_used += size;
+
+    if(key)
+        last_idr = seq;
+
+    pthread_mutex_unlock(&orbis_lock);
+}
+
+#endif
+
