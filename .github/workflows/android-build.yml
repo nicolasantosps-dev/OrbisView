@@ -25,7 +25,8 @@ jobs:
       - name: Instalar dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool protobuf-compiler python3-protobuf python3-pip
+          protoc --version
 
       - name: Configurar Android SDK
         run: |
@@ -38,7 +39,7 @@ jobs:
 
       - name: Compilar APK
         working-directory: android
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug
 
       - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
