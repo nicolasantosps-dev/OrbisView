@@ -7,6 +7,8 @@ import io.livekit.android.room.Room
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.VideoCaptureParameter
+import io.livekit.android.room.track.VideoEncoding
+import io.livekit.android.room.participant.VideoTrackPublishOptions
 import kotlinx.coroutines.CancellationException
 
 class OnstreamPublisher(context: Context) {
@@ -80,9 +82,22 @@ class OnstreamPublisher(context: Context) {
 
         track.startCapture()
 
-        room.localParticipant.publishVideoTrack(track)
+        val publishOptions = VideoTrackPublishOptions(
+            name = "onstream-gameplay",
+            videoEncoding = VideoEncoding(
+                maxBitrate = 2000000,
+                maxFps = 30
+            ),
+            simulcast = false,
+            videoCodec = "h264"
+        )
 
-        Log.i(TAG, "Solicitacao de publicacao concluida")
+        room.localParticipant.publishVideoTrack(
+            track,
+            publishOptions
+        )
+
+        Log.i(TAG, "ONSTREAM 720p 30FPS H264")
     }
 
     fun disconnect() {
