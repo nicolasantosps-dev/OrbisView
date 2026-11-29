@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #define ORBIS_PORT 8090
 #define ORBIS_QUEUE 600
@@ -119,25 +120,26 @@ static const char orbis_html[] =
 "<!DOCTYPE html>"
 "<html><head>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>OrbisView Live</title>"
+"<title>ONLIVE</title>"
 "<style>"
-"body{background:#101014;color:white;"
+"body{background:#0b0b0d;color:white;"
 "font-family:Arial;text-align:center;margin:12px}"
-"h1{color:#a970ff}"
+"h1{font-style:italic}"
+"h1 span{color:#ed2338}"
 "canvas{width:100%;max-width:1280px;"
 "background:black;aspect-ratio:16/9}"
-"button{background:#9147ff;color:white;"
+"button{background:#c51d30;color:white;"
 "border:0;padding:14px 24px;"
 "border-radius:12px;font-size:16px;margin:4px}"
 "#info{font-size:13px;color:#aaa}"
 "</style></head><body>"
-"<h1>ORBISVIEW LIVE</h1>"
+"<h1>ON<span>LIVE</span></h1>"
 "<canvas id='screen'></canvas>"
 "<p id='msg'>Pronto para transmitir</p>"
 "<button id='play'>Assistir gameplay</button>"
 "<button id='full'>Tela cheia</button>"
 "<p id='info'></p>"
-"<p>V0.5 - Low Latency</p>"
+"<p>V0.5.1 - Keyframe Fix</p>"
 "<script>"
 "const msg=document.getElementById('msg');"
 "const info=document.getElementById('info');"
@@ -146,23 +148,28 @@ static const char orbis_html[] =
 
 "let decoder=null,running=false,ready=false;"
 "let sps=null,pps=null,ts=0;"
-"let total=0,rendered=0,fps=0;"
+"let total=0,rendered=0,fps=0,keys=0;"
 "let pending=new Uint8Array(0);"
 
 "setInterval(()=>{"
 "info.textContent='FPS: '+fps+"
 "' | Imagens: '+rendered+"
-"' | Fila: '+(decoder?decoder.decodeQueueSize:0);"
+"' | Keyframes: '+keys+"
+"' | Fila: '+(decoder&&decoder.state!=='closed'"
+"?decoder.decodeQueueSize:0)+"
+"' | SPS: '+!!sps+' | PPS: '+!!pps;"
 "fps=0;},1000);"
 
 "function units(b){"
 "let a=[];"
-"for(let i=0;i+3<b.length;i++){"
+"for(let i=0;i+2<b.length;i++){"
 "if(b[i]===0&&b[i+1]===0){"
 "if(b[i+2]===1){a.push([i,i+3]);i+=2;}"
-"else if(b[i+2]===0&&b[i+3]===1){"
+"else if(i+3<b.length&&"
+"b[i+2]===0&&b[i+3]===1){"
 "a.push([i,i+4]);i+=3;}}}"
-"return a.map((v,i)=>({"
+"return a.filter(v=>v[1]<b.length)"
+".map((v,i)=>({"
 "type:b[v[1]]&31,"
 "data:b.slice(v[1],i+1<a.length?a[i+1][0]:b.length)"
 "}));}"
@@ -170,40 +177,80 @@ static const char orbis_html[] =
 "function hex(n){"
 "return n.toString(16).padStart(2,'0');}"
 
+"function makeDecoder(){"
+"return new VideoDecoder({"
+"output:f=>{"
+"try{"
+"if(canvas.width!==f.displayWidth)"
+"canvas.width=f.displayWidth;"
+"if(canvas.height!==f.displayHeight)"
+"canvas.height=f.displayHeight;"
+"ctx.drawImage(f,0,0);"
+"rendered++;fps++;"
+"msg.textContent='TRANSMITINDO';"
+"}finally{f.close();}},"
+"error:e=>{ready=false;"
+"msg.textContent='Ressincronizando: '+e.message;}"
+"});}"
+
 "async function process(b,reset){"
+
 "if(reset){"
-"if(decoder.state==='configured')decoder.reset();"
+"if(decoder&&decoder.state==='configured')"
+"decoder.reset();"
 "ready=false;}"
+
 "let n=units(b);total++;"
+
 "for(let u of n){"
 "if(u.type===7)sps=u.data;"
 "if(u.type===8)pps=u.data;}"
+
 "let key=n.some(u=>u.type===5);"
+"let picture=n.some(u=>u.type===1||u.type===5);"
+
+"if(!picture)return;"
+"if(key)keys++;"
+
+"if(!decoder||decoder.state==='closed'){"
+"decoder=makeDecoder();ready=false;}"
 
 "if(!ready){"
 "if(!sps||!pps||!key||sps.length<4){"
 "msg.textContent='Aguardando quadro-chave';return;}"
+
 "decoder.configure({"
 "codec:'avc1.'+hex(sps[1])+hex(sps[2])+hex(sps[3]),"
 "optimizeForLatency:true,"
 "hardwareAcceleration:'prefer-hardware'});"
 "ready=true;}"
 
-"if(!n.some(u=>u.type===1||u.type===5))return;"
-
 "if(key&&sps&&pps){"
 "let out=new Uint8Array(8+sps.length+pps.length+b.length);"
-"out.set([0,0,0,1],0);out.set(sps,4);"
+"out.set([0,0,0,1],0);"
+"out.set(sps,4);"
 "out.set([0,0,0,1],4+sps.length);"
-"out.set(pps,8+sps.length);b=out;}"
+"out.set(pps,8+sps.length);"
 
-"while(decoder.decodeQueueSize>8&&running){"
+"out.set(b,8+sps.length+pps.length);"
+
+"b=out;}"
+
+"while(decoder.state==='configured'&&"
+"decoder.decodeQueueSize>8&&running){"
 "await new Promise(r=>setTimeout(r,4));}"
+
 "if(!running||decoder.state!=='configured')return;"
 
+"try{"
 "decoder.decode(new EncodedVideoChunk({"
 "type:key?'key':'delta',"
 "timestamp:ts+=16667,data:b}));"
+"}catch(e){"
+"ready=false;"
+"if(decoder.state==='configured')decoder.reset();"
+"msg.textContent='Aguardando novo keyframe: '+e.message;"
+"}"
 "}"
 
 "async function start(){"
@@ -212,24 +259,12 @@ static const char orbis_html[] =
 "msg.textContent='WebCodecs indisponivel';return;}"
 
 "running=true;ready=false;"
-"total=0;rendered=0;ts=0;"
+"total=0;rendered=0;ts=0;keys=0;"
 "sps=null;pps=null;"
 "pending=new Uint8Array(0);"
 
 "if(decoder&&decoder.state!=='closed')decoder.close();"
-
-"decoder=new VideoDecoder({"
-"output:f=>{"
-"if(canvas.width!==f.displayWidth)"
-"canvas.width=f.displayWidth;"
-"if(canvas.height!==f.displayHeight)"
-"canvas.height=f.displayHeight;"
-"ctx.drawImage(f,0,0);f.close();"
-"rendered++;fps++;"
-"msg.textContent='TRANSMITINDO';},"
-"error:e=>{running=false;ready=false;"
-"msg.textContent='Erro decoder: '+e.message;}"
-"});"
+"decoder=makeDecoder();"
 
 "let reader=null;"
 "try{"
@@ -241,6 +276,7 @@ static const char orbis_html[] =
 "while(running){"
 "let result=await reader.read();"
 "if(result.done)break;"
+
 "let combined=new Uint8Array("
 "pending.length+result.value.length);"
 "combined.set(pending);"
@@ -252,18 +288,23 @@ static const char orbis_html[] =
 "let view=new DataView(pending.buffer,offset,8);"
 "let size=view.getUint32(0);"
 "let flags=view.getUint32(4);"
+
 "if(size>2200000)throw Error('Pacote invalido');"
 "if(pending.length-offset<8+size)break;"
+
 "let b=pending.slice(offset+8,offset+8+size);"
 "await process(b,(flags&1)!==0);"
 "offset+=8+size;}"
+
 "pending=pending.slice(offset);"
 "}"
+
 "if(running)msg.textContent='Conexao encerrada';"
 "}catch(e){msg.textContent='Erro: '+e.message;}"
 "finally{"
-"running=false;"
+"running=false;ready=false;"
 "if(reader)try{await reader.cancel();}catch(e){}"
+"if(decoder&&decoder.state!=='closed')decoder.close();"
 "}}"
 
 "document.getElementById('play')."
@@ -411,6 +452,10 @@ static void *orbis_client(void *arg)
     int client = (int)(intptr_t)arg;
 
     struct timeval timeout = {3,0};
+    int opt = 1;
+
+    setsockopt(client,IPPROTO_TCP,
+        TCP_NODELAY,&opt,sizeof(opt));
 
     setsockopt(client,SOL_SOCKET,
         SO_RCVTIMEO,&timeout,sizeof(timeout));
